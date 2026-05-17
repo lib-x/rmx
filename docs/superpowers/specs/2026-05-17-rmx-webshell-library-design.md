@@ -2,16 +2,37 @@
 
 ## Goal
 
-`rmx` is a Tokio-first Rust library for managing interactive PTY-backed shell sessions from an Axum WebShell backend. It exposes a stable API for WebSocket terminal clients and future AI agents without binding callers to a specific session lifecycle implementation.
+`rmx` is a Tokio-first Rust library for managing interactive PTY-backed shell sessions from an Axum WebShell backend. It exposes a stable API for WebSocket terminal clients and future AI agents while letting callers choose the session lifecycle strategy.
 
-The first implementation provides in-process sessions that live inside the Axum server process. The public API is designed around a backend abstraction so later implementations can add daemon-backed, SSH-backed, container-backed, or remote-agent-backed sessions without changing normal caller code.
+The primary target is a persistent WebShell profile:
+
+- `DaemonBackend` keeps live PTY sessions outside the Axum process.
+- `FileStore` persists session metadata, task journal entries, and bounded raw history.
+- Axum can restart, rebuild `SessionManager`, reconnect to the daemon, list existing sessions, fetch history, and reattach WebSocket clients.
+
+`InProcessBackend` remains available as a simpler non-persistent profile for tests and lightweight embedding.
 
 ## Non-Goals
 
-- `rmx` will not implement a CLI in the first version.
+- `rmx` will not implement an end-user CLI in the first version.
 - `rmx` will not preserve zmx's Unix socket wire protocol.
+- `rmx` will not make a live shell process persistent with files alone.
 - `rmx` will not expose raw PTY file descriptors as part of the stable public API.
 - `rmx` will not implement full terminal rendering, HTML history, or plain-text VT parsing in the first version.
+
+## Core Persistence Rule
+
+Two forms of persistence are separate:
+
+1. Stored session data
+   - Metadata, history, task records, and daemon registry files can be stored in files.
+   - This lets callers recover lists, history, and known task state after restart.
+
+2. Live PTY ownership
+   - A running shell, process tree, and PTY file descriptor cannot be preserved by writing files.
+   - Live sessions survive Axum restart only when an independent daemon or worker process keeps owning the PTY.
+
+Therefore the durable WebShell profile is `DaemonBackend + FileStore`, not `InProcessBackend + FileStore`.
 
 ## Primary Consumers
 
@@ -21,33 +42,59 @@ The first implementation provides in-process sessions that live inside the Axum 
 
 ## Architecture
 
-The library has three layers:
+The library has four layers:
 
 1. Public API layer
    - Owns stable caller-facing types such as `SessionManager`, `SessionHandle`, `SessionId`, `SessionOptions`, `RunOptions`, `TaskHandle`, `SessionEvent`, and `HistorySnapshot`.
    - Keeps API objects `Send + Sync` friendly for Axum state and Tokio tasks.
 
 2. Backend layer
-   - Defines a `SessionBackend` trait used internally by `SessionManager`.
-   - First version ships `InProcessBackend`.
-   - Future backends can preserve the same API while changing where sessions live.
+   - Defines session lifecycle behavior.
+   - `DaemonBackend` connects to or starts a local daemon that owns live PTY sessions.
+   - `InProcessBackend` owns sessions inside the current process and is not restart-persistent.
 
-3. Runtime layer
-   - Implements the in-process PTY event loop.
-   - Owns PTY child process state, writer commands, output reader, resize handling, event broadcast, task state, and bounded history.
+3. Store layer
+   - Defines persisted state behavior separately from live PTY ownership.
+   - `FileStore` is the first durable store.
+   - Future `SqliteStore` can support stronger querying, task history, auditing, and AI workflows.
+
+4. Runtime layer
+   - Implements PTY event loops in either the daemon process or the in-process backend.
+   - Owns child process state, writer commands, output reader, resize handling, event fanout, task state, and bounded history writes.
    - Is not exposed directly to callers.
 
 ## Public API Shape
 
-Typical setup:
+Persistent WebShell setup:
 
 ```rust
 use std::sync::Arc;
-use rmx::{InProcessBackend, SessionManager};
+use rmx::{DaemonBackend, FileStore, SessionManager};
+
+let store = FileStore::new("/var/lib/rmx")?;
+let backend = DaemonBackend::builder()
+    .store(store)
+    .auto_spawn(true)
+    .build()
+    .await?;
 
 let manager = Arc::new(
     SessionManager::builder()
-        .backend(InProcessBackend::new())
+        .backend(backend)
+        .build()
+        .await?
+);
+```
+
+Non-persistent embedded setup:
+
+```rust
+use std::sync::Arc;
+use rmx::{InProcessBackend, MemoryStore, SessionManager};
+
+let manager = Arc::new(
+    SessionManager::builder()
+        .backend(InProcessBackend::new(MemoryStore::new()))
         .build()
         .await?
 );
@@ -60,7 +107,9 @@ let session = manager
     .get_or_create("dev", SessionOptions::default())
     .await?;
 
+let history = session.history().await?;
 let mut events = session.subscribe().await?;
+
 session.resize(rows, cols).await?;
 session.write_input(bytes).await?;
 ```
@@ -137,7 +186,7 @@ The exact internal fields stay private. Construction and validation happen throu
 
 ## Session IDs
 
-`SessionId::new` validates user-provided names before they enter backend code.
+`SessionId::new` validates user-provided names before they enter backend or store code.
 
 Rules:
 
@@ -171,11 +220,17 @@ pub enum RmxError {
     #[error("backend error: {0}")]
     Backend(String),
 
+    #[error("store error: {0}")]
+    Store(String),
+
     #[error("operation timed out")]
     Timeout,
 
     #[error("session is closed")]
     SessionClosed,
+
+    #[error("daemon is unavailable")]
+    DaemonUnavailable,
 }
 ```
 
@@ -211,44 +266,125 @@ Design constraints:
 - `SessionHandle` is safe to move into independent Tokio tasks.
 - API methods do not block the Tokio runtime.
 - Writes after session close return `RmxError::SessionClosed`.
+- Common caller code should not branch on daemon vs in-process backends.
 
 ## Backend Abstraction
 
-The backend abstraction controls session lifecycle and storage location.
+The backend abstraction controls live session lifecycle.
 
-First version:
+First durable profile:
+
+- `DaemonBackend`
+  - Sessions live in a local daemon process.
+  - Axum can restart and reconnect.
+  - The daemon owns live PTY file descriptors and shell process trees.
+  - The daemon uses a local IPC transport hidden behind `SessionManager`.
+
+Non-durable profile:
 
 - `InProcessBackend`
   - Sessions live inside the host process.
   - Dropping the manager or shutting down the process closes sessions.
-  - Best for first WebShell integration.
+  - Best for tests, examples, and applications that do not need restart persistence.
 
-Future versions:
+Future profiles:
 
-- `DaemonBackend`
-  - Sessions live outside the Axum process.
-  - Axum can reconnect after restart.
-  - Requires a separate protocol and lifecycle manager.
-
-- Custom backends
-  - SSH, container, namespace, remote agent, or sandboxed environment backends can implement the same behavior.
+- SSH, container, namespace, or remote-agent backends can implement the same public behavior.
 
 The public `SessionManager` API should not require users to branch on backend type for common operations.
 
-## In-Process Runtime Behavior
+## Daemon Packaging
 
-Creating an in-process session:
+`DaemonBackend` needs an independent process to keep PTY sessions alive when Axum restarts. The first version provides this as a companion helper, not as an end-user CLI.
+
+The daemon can be started in two supported ways:
+
+- Library-managed startup through `DaemonBackend::builder().auto_spawn(true)`.
+- Supervisor-managed startup by calling a daemon entrypoint or running the packaged helper process before Axum starts.
+
+The public WebShell integration still uses `SessionManager`; callers should not call daemon IPC methods directly for normal session operations.
+
+## Store Abstraction
+
+The store abstraction controls persisted session data. It does not own live PTYs.
+
+First stores:
+
+- `MemoryStore`
+  - Stores metadata and history in memory.
+  - Used by `InProcessBackend` tests and non-durable usage.
+
+- `FileStore`
+  - Stores data under a caller-provided directory.
+  - Persists session metadata, bounded raw history, and task journal records.
+  - Uses append-friendly files for output/history and atomic replace for compact metadata files.
+
+Future store:
+
+- `SqliteStore`
+  - Supports stronger query patterns for AI task history, auditing, pagination, and richer metadata.
+
+FileStore layout:
+
+```text
+<root>/
+  daemon/
+    socket
+    pid
+  sessions/
+    <session-id>/
+      meta.json
+      history.bin
+      tasks.jsonl
+```
+
+FileStore consistency rules:
+
+- `meta.json` is written via temporary file plus atomic rename.
+- `history.bin` is append-only and truncated or rotated when it exceeds the configured byte limit.
+- `tasks.jsonl` is append-only so task events survive process crashes better than a single rewritten JSON file.
+- Store format includes a schema version for future migration.
+
+## Daemon Runtime Behavior
+
+Starting or connecting:
+
+1. `DaemonBackend::build` checks the configured daemon socket.
+2. If the daemon is available, it connects.
+3. If unavailable and `auto_spawn` is true, it starts a companion daemon process.
+4. The daemon opens the same `FileStore` root and reconstructs the session registry from metadata.
+5. Live sessions already owned by the daemon remain available after Axum restart.
+
+Creating a daemon session:
 
 1. Resolve shell from `SessionOptions.shell`, then `$SHELL`, then `/bin/sh`.
 2. Spawn shell inside a PTY with configured cwd, env, rows, and cols.
-3. Start a runtime task that owns the PTY and receives control messages.
-4. Start output handling that reads PTY bytes and publishes events.
-5. Keep a bounded byte history for reconnects and AI context.
+3. Write session metadata to `FileStore`.
+4. Start a runtime task that owns the PTY and receives control messages.
+5. Start output handling that reads PTY bytes, publishes events, and appends to history.
+
+Reattaching after Axum restart:
+
+1. Axum rebuilds `SessionManager`.
+2. `DaemonBackend` reconnects to the local daemon.
+3. `manager.list()` returns daemon-known sessions.
+4. `manager.get(id)` returns a new `SessionHandle`.
+5. WebSocket handlers call `history()` for replay and `subscribe()` for live output.
+
+If Axum restarts but the daemon survives, live sessions survive. If the daemon process also exits, only stored metadata/history/task records remain.
+
+## In-Process Runtime Behavior
+
+Creating an in-process session follows the same PTY event model as daemon sessions, but the runtime task lives inside the caller process. It can use `MemoryStore` or `FileStore`.
+
+`InProcessBackend + FileStore` persists stored data but does not keep live shell sessions alive across Axum restart.
+
+## Event Flow
 
 Output path:
 
 1. PTY emits bytes.
-2. Runtime appends bytes to `HistoryBuffer`.
+2. Runtime appends bytes to the configured store history.
 3. Runtime publishes `SessionEvent::Output { bytes }`.
 4. WebSocket bridges forward bytes to browser terminal clients.
 
@@ -256,7 +392,8 @@ Input path:
 
 1. Browser WebSocket receives terminal input bytes.
 2. Handler calls `SessionHandle::write_input`.
-3. Runtime writes bytes to PTY stdin.
+3. Backend sends input to the runtime that owns the PTY.
+4. Runtime writes bytes to PTY stdin.
 
 Resize path:
 
@@ -270,7 +407,8 @@ Close path:
 1. Caller calls `SessionHandle::close` or manager closes the session.
 2. Runtime terminates the PTY child process.
 3. Runtime publishes `SessionEvent::Exited`.
-4. Further writes fail with `SessionClosed`.
+4. Store metadata is updated to mark the session closed.
+5. Further writes fail with `SessionClosed`.
 
 ## Command Running
 
@@ -281,7 +419,9 @@ First-version behavior:
 - It sends a command to the PTY as shell input.
 - It appends an internal completion marker.
 - It emits `TaskStarted` before sending command input.
+- It appends task-started state to the store task journal.
 - It emits `TaskFinished` when the completion marker is observed.
+- It appends task-finished state to the store task journal.
 - `TaskHandle::wait` resolves when the completion marker is observed.
 - If `RunOptions.timeout` elapses before completion, `TaskHandle::wait` returns `RmxError::Timeout`.
 
@@ -289,13 +429,15 @@ This is appropriate for AI and automation commands. Interactive TUI programs, pr
 
 ## History
 
-History is stored as raw PTY bytes in a bounded ring buffer.
+History is stored as raw PTY bytes in a bounded buffer.
 
 First-version behavior:
 
 - `history_limit_bytes` controls maximum retained bytes per session.
 - `HistorySnapshot.truncated` is true if older bytes were dropped.
 - The library does not promise UTF-8, plain text, or rendered terminal state in the first version.
+- `DaemonBackend + FileStore` lets Axum fetch history after restart.
+- History persistence does not imply the shell process is still alive.
 
 Future extensions can add rendered snapshots or VT parsing without changing the raw byte history API.
 
@@ -307,6 +449,7 @@ The intended Axum integration is:
 - Validate authentication and authorization in Axum handlers before calling `rmx`.
 - Use one task to forward `SessionEvent::Output` to the WebSocket.
 - Use another task to forward WebSocket input and resize messages to `SessionHandle`.
+- On WebSocket reconnect, call `history()` first, then `subscribe()`.
 
 `rmx` does not own HTTP authentication, authorization, routing, or WebSocket message schemas. Those remain the application boundary.
 
@@ -321,6 +464,7 @@ Library responsibilities:
 - Avoid logging raw terminal input/output by default.
 - Avoid exposing internal PTY file descriptors in stable APIs.
 - Return typed errors instead of panicking for normal runtime failures.
+- Keep FileStore writes inside the configured root.
 
 Application responsibilities:
 
@@ -329,6 +473,7 @@ Application responsibilities:
 - Decide whether a user or AI agent may run commands.
 - Rate-limit session creation and command execution.
 - Decide cwd, env, shell, and sandboxing policy.
+- Protect the FileStore root directory.
 - Avoid sending secrets into history unless the application intentionally allows it.
 
 ## Testing Strategy
@@ -338,17 +483,27 @@ Unit tests:
 - `SessionId` validation accepts normal names and rejects unsafe names.
 - `HistoryBuffer` retains newest bytes and reports truncation.
 - `RunOptions` and `SessionOptions` defaults are stable.
+- `FileStore` writes metadata atomically and keeps session IDs inside the root.
+- `FileStore` appends and reloads task journal records.
 - Event subscribers receive published output events.
 - Closed sessions map writes to `SessionClosed`.
 
 Tokio integration tests:
 
-- Spawn a `/bin/sh` session.
+- Spawn an in-process `/bin/sh` session.
 - Write `echo marker\n` and assert output contains `marker`.
 - Resize the PTY and assert the operation succeeds.
 - Call `history` after output and assert it contains the marker.
 - Close the session and assert later writes fail.
 - Run a command with `run` and assert task completion is observed.
+
+Daemon integration tests:
+
+- Start a daemon-backed manager with a temporary `FileStore`.
+- Create a session and write output.
+- Drop and rebuild the manager while leaving the daemon running.
+- Reconnect to the same session, fetch history, and assert live output still works.
+- Stop the daemon and assert stored metadata/history remains readable while live writes fail.
 
 API shape tests:
 
@@ -361,9 +516,12 @@ API shape tests:
 1. Define public types and errors.
 2. Add `SessionId` validation.
 3. Add bounded `HistoryBuffer`.
-4. Define backend trait and `SessionManager` wrapper.
-5. Implement `InProcessBackend` session registry.
-6. Implement PTY runtime spawn, input, output, resize, and close.
-7. Implement event subscription and history snapshots.
-8. Implement shell-oriented `run` and `TaskHandle`.
-9. Add focused unit and integration tests.
+4. Define `SessionStore` and implement `MemoryStore`.
+5. Implement `FileStore` metadata, history, and task journal persistence.
+6. Define backend trait and `SessionManager` wrapper.
+7. Implement `InProcessBackend` for fast local testing of the runtime.
+8. Implement PTY runtime spawn, input, output, resize, close, events, and history snapshots.
+9. Implement shell-oriented `run` and `TaskHandle`.
+10. Implement daemon process runtime and local IPC transport.
+11. Implement `DaemonBackend` connect, auto-spawn, reconnect, and live session lookup.
+12. Add focused unit, Tokio integration, daemon integration, and API shape tests.
